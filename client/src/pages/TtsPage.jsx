@@ -5,23 +5,58 @@ import TextInput from "../components/TextInput";
 import LanguageSelector from "../components/LanguageSelector";
 import VoiceSelector from "../components/VoiceSelector";
 import GenerateButton from "../components/GenerateButton";
-import AudioPlayer from "../components/AudioPlayer";
 import ErrorMessage from "../components/ErrorMessage";
+import ResultCard from "../components/ResultCard";
+
+const decode = (s) =>
+  s
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, "&");
+
+async function viaGoogle(text, target) {
+  const url =
+    "https://translate.googleapis.com/translate_a/single" +
+    `?client=gtx&sl=en&tl=${target}&dt=t&q=${encodeURIComponent(text)}`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Google translate failed (${res.status})`);
+  const data = await res.json();
+  return data[0].map((part) => part[0]).join("");
+}
+
+async function viaMyMemory(text, target) {
+  const url =
+    "https://api.mymemory.translated.net/get" +
+    `?q=${encodeURIComponent(text)}&langpair=en|${target}`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Translation failed (${res.status})`);
+  const data = await res.json();
+  if (Number(data.responseStatus) !== 200) {
+    throw new Error(data.responseDetails || "Translation failed");
+  }
+  return decode(data.responseData.translatedText);
+}
+
+// Translate in the browser so the request uses the user's own IP
+async function translateInBrowser(text, code) {
+  const target = code.split("-")[0];
+  try {
+    return await viaGoogle(text, target);
+  } catch {
+    return await viaMyMemory(text, target);
+  }
+}
 
 export default function TtsPage() {
   const [text, setText] = useState("");
-  const [translated, setTranslated] = useState("");
-  const [translating, setTranslating] = useState(false);
   const [languages, setLanguages] = useState([]);
   const [language, setLanguage] = useState("");
   const [voices, setVoices] = useState([]);
   const [voice, setVoice] = useState("");
   const [voicesLoading, setVoicesLoading] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [audioUrl, setAudioUrl] = useState(null);
+  const [result, setResult] = useState(null);
   const [error, setError] = useState("");
-
-  const isEnglish = language === "en-US";
 
   useEffect(() => {
     api
@@ -46,67 +81,50 @@ export default function TtsPage() {
       .finally(() => setVoicesLoading(false));
   }, [languages]);
 
-  useEffect(() => () => audioUrl && URL.revokeObjectURL(audioUrl), [audioUrl]);
+  const nameOf = (code) => languages.find((l) => l.code === code)?.name || code;
 
-  // text ya language badle to purana translation hata do
-  const changeText = (t) => {
-    setText(t);
-    setTranslated("");
-  };
-  const changeLanguage = (code) => {
-    setLanguage(code);
-    setTranslated("");
-  };
-
-  const translate = async () => {
-    setError("");
-    if (!text.trim()) return setError("Please enter some text.");
-    setTranslating(true);
-    try {
-      const { data } = await api.post("/translate", { text, language });
-      setTranslated(data.text);
-    } catch (e) {
-      setError(await getErrorMessage(e));
-    } finally {
-      setTranslating(false);
-    }
-  };
+  const patchResult = (patch) =>
+    setResult((prev) => (prev ? { ...prev, ...patch } : prev));
 
   const generate = async () => {
     setError("");
+    if (!text.trim()) return setError("Please enter some text.");
+    if (!language) return setError("Please select a language.");
+    if (!voice) return setError("Please select a voice.");
 
-    const spoken = isEnglish ? text : translated;
-
-    if (!spoken.trim()) {
-      return setError(
-        isEnglish ? "Please enter some text." : "Click Translate first."
-      );
-    }
-
-    if (!voice) {
-      return setError("Please select a voice.");
-    }
-
+    const code = language;
     setLoading(true);
+    setResult({
+      code,
+      name: nameOf(code),
+      status: "pending",
+      text: "",
+      historyId: null,
+      error: "",
+    });
 
     try {
-      // Generate audio and save it to Cloudinary
+      let spoken = text.trim();
+
+      if (code !== "en-US") {
+        patchResult({ status: "translating" });
+        spoken = (await translateInBrowser(spoken, code)).slice(0, 500);
+      }
+
+      patchResult({ text: spoken, status: "generating" });
+
       const { data } = await api.post("/tts", {
         text: spoken,
-        language,
+        language: code,
         voice,
       });
 
-      if (!data.historyId) {
-        throw new Error("History ID was not returned by server.");
-      }
+      if (!data.historyId) throw new Error("History ID was not returned.");
 
-      console.log("HISTORY ID:", data.historyId);
-
-      // Play audio through authenticated history streaming API
-      setAudioUrl(`/history/${data.historyId}/stream`);
+      patchResult({ status: "done", historyId: data.historyId });
     } catch (e) {
-      setError(await getErrorMessage(e));
+      const msg = e.response ? await getErrorMessage(e) : e.message;
+      patchResult({ status: "error", error: msg });
     } finally {
       setLoading(false);
     }
@@ -114,42 +132,23 @@ export default function TtsPage() {
 
   const clear = () => {
     setText("");
-    setTranslated("");
+    setResult(null);
     setError("");
-    setAudioUrl(null);
   };
 
   return (
     <div>
       <h2>Text to Speech</h2>
 
-      <TextInput value={text} onChange={changeText} />
+      <TextInput value={text} onChange={setText} />
 
       <div className="row language-row">
         <LanguageSelector
           languages={languages}
           value={language}
-          onChange={changeLanguage}
+          onChange={setLanguage}
         />
-        {!isEnglish && (
-          <button onClick={translate} disabled={translating}>
-            {translating ? "Translating..." : "Translate"}
-          </button>
-        )}
       </div>
-
-      {!isEnglish && translated && (
-        <div>
-          <label htmlFor="translated">Translated text (you can edit):</label>
-          <textarea
-            id="translated"
-            rows={5}
-            value={translated}
-            maxLength={500}
-            onChange={(e) => setTranslated(e.target.value)}
-          />
-        </div>
-      )}
 
       <div className="row">
         <VoiceSelector
@@ -172,7 +171,8 @@ export default function TtsPage() {
       </div>
 
       <ErrorMessage message={error} />
-      <AudioPlayer url={audioUrl} />
+
+      {result && <ResultCard key={result.code} item={result} />}
     </div>
   );
 }
