@@ -1,9 +1,11 @@
 require("dotenv").config();
+
 const express = require("express");
 const cors = require("cors");
 const mongoose = require("mongoose");
 
 const app = express();
+app.set("trust proxy", 1);
 app.use(
   cors({
     origin: process.env.CLIENT_ORIGIN,
